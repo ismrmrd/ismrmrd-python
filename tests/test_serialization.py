@@ -337,3 +337,74 @@ def test_peek_close():
     assert d.peek() == ISMRMRDMessageID.CLOSE
     objects = list(d.deserialize())
     assert objects == []
+
+
+def test_0d_ndarray_serialization():
+    arr = np.array(3.5, dtype=np.float32)
+    stream = io.BytesIO()
+    with ProtocolSerializer(stream) as s:
+        s.serialize(arr)
+    stream.seek(0)
+    objects = list(ProtocolDeserializer(stream).deserialize())
+    assert len(objects) == 1
+    assert objects[0].shape == ()
+    assert objects[0].dtype == np.float32
+    assert np.array_equal(objects[0], arr)
+
+
+def test_short_read_stream_deserialization():
+    """Streams returning fewer bytes than requested per read() (e.g. sockets/pipes) must round-trip."""
+    from ismrmrd.serialization import ISMRMRDMessageID
+
+    class ChunkedStream:
+        def __init__(self, data: bytes, max_chunk: int = 7) -> None:
+            self._buf = io.BytesIO(data)
+            self._max_chunk = max_chunk
+
+        def read(self, n: int = -1) -> bytes:
+            if n is None or n < 0:
+                return self._buf.read()
+            return self._buf.read(min(n, self._max_chunk))
+
+    img = common.create_random_image()
+    acq = common.create_random_acquisition()
+    wf = common.create_random_waveform()
+    header = common.create_example_ismrmrd_header()
+    arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+    scalar = np.array(42, dtype=np.int16)
+    cfg_file = ConfigFile("default.xml")
+    cfg_text = ConfigText("<cfg/>")
+    text = "hello chunked stream"
+
+    raw = io.BytesIO()
+    with ProtocolSerializer(raw) as s:
+        for item in (img, acq, wf, header, arr, scalar, cfg_file, cfg_text, text):
+            s.serialize(item)
+
+    d = ProtocolDeserializer(ChunkedStream(raw.getvalue(), max_chunk=7))
+    assert d.peek() == ISMRMRDMessageID.IMAGE
+    assert d.peek_image_data_type() == img.data_type
+    objects = list(d.deserialize())
+    assert len(objects) == 9
+    assert np.array_equal(objects[0].data, img.data)
+    assert np.array_equal(objects[1].data, acq.data)
+    assert np.array_equal(objects[1].traj, acq.traj)
+    assert np.array_equal(objects[2].data, wf.data)
+    assert objects[3].toXML() == header.toXML()
+    assert np.array_equal(objects[4], arr)
+    assert objects[5].shape == () and np.array_equal(objects[5], scalar)
+    assert objects[6] == cfg_file
+    assert objects[7] == cfg_text
+    assert objects[8] == text
+
+
+def test_truncated_stream_raises_eof():
+    import pytest
+
+    acq = common.create_random_acquisition()
+    raw = io.BytesIO()
+    with ProtocolSerializer(raw) as s:
+        s.serialize(acq)
+    truncated = io.BytesIO(raw.getvalue()[:20])
+    with pytest.raises(EOFError):
+        list(ProtocolDeserializer(truncated).deserialize())
