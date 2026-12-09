@@ -1,6 +1,7 @@
 """
 Implements ProtocolSerializer and ProtocolDeserializer for streaming ISMRMRD objects (Acquisition, Image, Waveform, etc.)
 """
+import math
 import struct
 from typing import Union, BinaryIO, Any, Generator, cast
 import numpy as np
@@ -170,6 +171,22 @@ class ProtocolDeserializer:
         if self._owns_stream:
             self._stream.close()
 
+    def _read_exactly(self, n: int) -> bytes:
+        """Read exactly *n* bytes from the stream, looping on short reads."""
+        if n == 0:
+            return b""
+        chunks = []
+        remaining = n
+        while remaining > 0:
+            chunk = self._stream.read(remaining)
+            if not chunk:
+                raise EOFError(
+                    f"Unexpected end of stream (expected {n} bytes, got {n - remaining})"
+                )
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
     def peek(self) -> int:
         """Return the message ID of the next message without consuming it.
 
@@ -178,16 +195,15 @@ class ProtocolDeserializer:
         requiring a separate read.  Matches the C++ ``ProtocolDeserializer::peek()``.
         """
         if self._peeked_id == ISMRMRDMessageID.UNPEEKED:
-            msg_id_bytes = self._stream.read(2)
-            if not msg_id_bytes or len(msg_id_bytes) < 2:
-                raise EOFError("End of stream or incomplete message ID")
+            msg_id_bytes = self._read_exactly(2)
             self._peeked_id = struct.unpack('<H', msg_id_bytes)[0]
             if self._peeked_id == ISMRMRDMessageID.IMAGE:
                 from ismrmrd.image import ImageHeader
                 import ctypes
                 header_size = ctypes.sizeof(ImageHeader)
-                self._peeked_image_header = self._stream.read(header_size)
-                if len(self._peeked_image_header) < header_size:
+                try:
+                    self._peeked_image_header = self._read_exactly(header_size)
+                except EOFError:
                     self._peeked_id = ISMRMRDMessageID.UNPEEKED
                     self._peeked_image_header = None
                     raise EOFError("Incomplete IMAGE header in stream")
@@ -215,23 +231,21 @@ class ProtocolDeserializer:
                 msg_id = self._peeked_id
                 self._peeked_id = ISMRMRDMessageID.UNPEEKED
             else:
-                msg_id_bytes = self._stream.read(2)
-                if not msg_id_bytes or len(msg_id_bytes) < 2:
-                    raise EOFError("End of stream or incomplete message ID")
+                msg_id_bytes = self._read_exactly(2)
                 msg_id = struct.unpack('<H', msg_id_bytes)[0]
 
             if msg_id == ISMRMRDMessageID.ACQUISITION:
-                yield Acquisition.deserialize_from(self._stream.read)
+                yield Acquisition.deserialize_from(self._read_exactly)
             elif msg_id == ISMRMRDMessageID.IMAGE:
                 # For images, the header may have already been read by peek()
                 if self._peeked_image_header is not None:
                     buffered_header = self._peeked_image_header
                     self._peeked_image_header = None
-                    yield Image.deserialize_from_with_header(buffered_header, self._stream.read)
+                    yield Image.deserialize_from_with_header(buffered_header, self._read_exactly)
                 else:
-                    yield Image.deserialize_from(self._stream.read)
+                    yield Image.deserialize_from(self._read_exactly)
             elif msg_id == ISMRMRDMessageID.WAVEFORM:
-                yield Waveform.deserialize_from(self._stream.read)
+                yield Waveform.deserialize_from(self._read_exactly)
             elif msg_id == ISMRMRDMessageID.HEADER:
                 yield self._deserialize_ismrmrd_header()
             elif msg_id == ISMRMRDMessageID.NDARRAY:
@@ -249,52 +263,36 @@ class ProtocolDeserializer:
 
     def _deserialize_config_file(self) -> ConfigFile:
         """Reads the fixed 1024-byte CONFIG_FILE payload and returns it as a ConfigFile."""
-        payload = self._stream.read(_CONFIG_FILE_SIZE)
-        if len(payload) < _CONFIG_FILE_SIZE:
-            raise EOFError("Incomplete CONFIG_FILE payload")
+        payload = self._read_exactly(_CONFIG_FILE_SIZE)
         return ConfigFile(payload.rstrip(b'\x00').decode('utf-8'))
 
     def _deserialize_ismrmrd_header(self) -> ismrmrdHeader:
-        length_bytes = self._stream.read(4)
-        if len(length_bytes) < 4:
-            raise EOFError("Incomplete header length")
+        length_bytes = self._read_exactly(4)
         length = struct.unpack('<I', length_bytes)[0]
-        header_bytes = self._stream.read(length)
-        if len(header_bytes) < length:
-            raise EOFError("Incomplete ISMRMRD header")
+        header_bytes = self._read_exactly(length)
         return CreateFromDocument(header_bytes)
 
     def _deserialize_ndarray(self) -> np.ndarray:
         header_fmt = '<H H H'
         header_size = struct.calcsize(header_fmt)
-        header_bytes = self._stream.read(header_size)
-        if len(header_bytes) < header_size:
-            raise EOFError("Incomplete NDArray header")
+        header_bytes = self._read_exactly(header_size)
         data_type, ver, ndim = struct.unpack(header_fmt, header_bytes)
 
         dims = []
         for _ in range(ndim):
-            dim_bytes = self._stream.read(8)
-            if len(dim_bytes) < 8:
-                raise EOFError("Incomplete NDArray dimensions")
+            dim_bytes = self._read_exactly(8)
             dims.append(struct.unpack('<Q', dim_bytes)[0])
 
-        nentries = np.prod(dims)
+        nentries = math.prod(dims)
         dtype = get_dtype_from_data_type(data_type)
         nbytes = nentries * dtype.itemsize
-        data_bytes = self._stream.read(nbytes)
-        if len(data_bytes) < nbytes:
-            raise EOFError("Incomplete NDArray data")
+        data_bytes = self._read_exactly(nbytes)
 
         arr = np.frombuffer(data_bytes, dtype=dtype).reshape(dims)
         return arr
 
     def _deserialize_text(self) -> str:
-        length_bytes = self._stream.read(4)
-        if len(length_bytes) < 4:
-            raise EOFError("Incomplete text length")
+        length_bytes = self._read_exactly(4)
         length = struct.unpack('<I', length_bytes)[0]
-        text_bytes = self._stream.read(length)
-        if len(text_bytes) < length:
-            raise EOFError("Incomplete text data")
+        text_bytes = self._read_exactly(length)
         return str(text_bytes, 'utf-8')
